@@ -1,87 +1,103 @@
+import argparse
+import os
+import sys
+import matplotlib
 import torch
-import torch.nn.functional as F
-import pandas as pd
-import numpy as np
-import matplotlib.pyplot as plt
 
-# Import your architecture
-from model import NeuralHawkesModel
+from data import (
+    DEFAULT_TRAIN_FRAC,
+    DEFAULT_VAL_FRAC,
+    EVENT_BUY_EXEC,
+    EVENT_SELL_EXEC,
+    NUM_EVENT_TYPES,
+    load_lobster_split,
+)
+from model import NeuralHawkesModel, get_device
 
-def plot_model_brain(message_path, model_weights_path, device):
-    print("--- Loading Data for Visualization ---")
-    
-    cols = ['Time', 'Type', 'OrderID', 'Size', 'Price', 'Direction']
-    df = pd.read_csv(message_path, names=cols, nrows=1000)
-    
-    df['TimeDelta'] = df['Time'].diff().fillna(0.0)
-    df['TimeDelta'] = np.clip(df['TimeDelta'], a_min=1e-9, a_max=None)
-    
-    def map_event(row):
-        e_type, direction = row['Type'], row['Direction']
-        if e_type == 1 and direction == 1: return 0
-        if e_type == 1 and direction == -1: return 1
-        if e_type in [2, 3]: return 2
-        if e_type in [4, 5] and direction == 1: return 3 # Market Buy
-        if e_type in [4, 5] and direction == -1: return 4 # Market Sell
-        return 2
-    df['MappedType'] = df.apply(map_event, axis=1)
+DEFAULT_MSG_PATH = "Dataset/AMZN_2012-06-21_34200000_57600000_message_5.csv"
+DEFAULT_WEIGHTS_PATH = "build/hawkes_weights.pth"
 
-    # 2. Setup Model
-    NUM_EVENT_TYPES = 5
-    EMBEDDING_DIM = 16
-    HIDDEN_DIM = 64
-    
-    model = NeuralHawkesModel(NUM_EVENT_TYPES, EMBEDDING_DIM, HIDDEN_DIM).to(device)
-    model.load_state_dict(torch.load(model_weights_path, map_location=device))
+
+def plot_model_brain(
+    message_path,
+    model_weights_path,
+    device=None,
+    split="test",
+    max_events=1000,
+    seq_len=50,
+    embedding_dim=16,
+    hidden_dim=64,
+    train_frac=DEFAULT_TRAIN_FRAC,
+    val_frac=DEFAULT_VAL_FRAC,
+    nrows=None,
+    save_path=None,
+    show=True,
+):
+    device = device if device is not None else get_device()
+
+    if not os.path.isfile(model_weights_path):
+        raise FileNotFoundError(
+            f"Model weights not found at '{model_weights_path}'. Run `python3 train.py` first."
+        )
+
+    print(f"--- Loading '{split}' Split Data for Visualization ---")
+    df = load_lobster_split(
+        message_path,
+        split=split,
+        train_frac=train_frac,
+        val_frac=val_frac,
+        nrows=nrows,
+    )
+    if max_events is not None:
+        df = df.iloc[:max_events].reset_index(drop=True)
+
+    model = NeuralHawkesModel(NUM_EVENT_TYPES, embedding_dim, hidden_dim).to(device)
+    state_dict = torch.load(model_weights_path, map_location=device, weights_only=True)
+    model.load_state_dict(state_dict)
     model.eval()
 
-    prices = (df['Price'] / 10000.0).values
-    mapped_types = df['MappedType'].values
-    time_deltas = df['TimeDelta'].values
-    times = df['Time'].values
+    prices = (df['Price'] / 10000.0).to_numpy()
+    mapped_types = df['MappedType'].to_numpy()
+    time_deltas = df['TimeDelta'].to_numpy()
+    times = df['Time'].to_numpy()
 
-    # 4. Run Inference to collect Intensities
-    hidden_dim = model.hidden_dim
-    h = torch.zeros(1, hidden_dim, device=device)
-    c = torch.zeros(1, hidden_dim, device=device)
-
+    c_post, o_post, decay_rate = model.init_state(1, device=device)
     buy_intensities = []
     sell_intensities = []
 
-    print("--- Running Inference ---")
+    print(f"--- Running Causal Inference on {len(mapped_types)} Test Events ---")
     with torch.no_grad():
         for idx in range(len(mapped_types)):
-            if idx > 0 and idx % 50 == 0:
-                h = torch.zeros(1, hidden_dim, device=device)
-                c = torch.zeros(1, hidden_dim, device=device)
+            if idx > 0 and idx % seq_len == 0:
+                c_post, o_post, decay_rate = model.init_state(1, device=device)
 
-            event_idx = torch.tensor([[mapped_types[idx]]], dtype=torch.long, device=device)
             dt = torch.tensor([[time_deltas[idx]]], dtype=torch.float32, device=device)
-            
-            x = model.embedding(event_idx).squeeze(1)
-            h, c, _ = model.cell(x, dt, h, c)
-            
-            intensities = F.softplus(model.intensity_layer(h))
-            
-            buy_intensities.append(intensities[0, 3].item())
-            sell_intensities.append(intensities[0, 4].item())
+            # Predict intensity BEFORE observing event idx
+            intensities, h_pre, c_pre = model.predict_step(c_post, o_post, decay_rate, dt)
+            buy_intensities.append(intensities[0, EVENT_BUY_EXEC].item())
+            sell_intensities.append(intensities[0, EVENT_SELL_EXEC].item())
+
+            # Update state AFTER observing event idx
+            event_idx = torch.tensor([mapped_types[idx]], dtype=torch.long, device=device)
+            _, c_post, o_post, decay_rate = model.update_step(event_idx, h_pre, c_pre)
+
+    if not show and "matplotlib.pyplot" not in sys.modules:
+        matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
 
     print("--- Rendering Plot ---")
     fig, (ax1, ax2, ax3) = plt.subplots(3, 1, figsize=(12, 10), sharex=True)
-    
 
     ax1.plot(times, prices, color='black', linewidth=1)
     ax1.set_ylabel("Price ($)")
-    ax1.set_title("LOBSTER Microstructure & Neural Hawkes Predictions")
+    ax1.set_title(f"LOBSTER Microstructure & Neural Hawkes Predictions ({split} split)")
     ax1.grid(True, alpha=0.3)
 
-    buy_exec_times = times[mapped_types == 3]
-    buy_exec_prices = prices[mapped_types == 3]
-    sell_exec_times = times[mapped_types == 4]
-    sell_exec_prices = prices[mapped_types == 4]
+    buy_exec_times = times[mapped_types == EVENT_BUY_EXEC]
+    sell_exec_times = times[mapped_types == EVENT_SELL_EXEC]
 
-    ax2.scatter(buy_exec_times, [1]*len(buy_exec_times), color='green', marker='^', label='True Buy Exec')
-    ax2.scatter(sell_exec_times, [-1]*len(sell_exec_times), color='red', marker='v', label='True Sell Exec')
+    ax2.scatter(buy_exec_times, [1] * len(buy_exec_times), color='green', marker='^', label='True Buy Exec')
+    ax2.scatter(sell_exec_times, [-1] * len(sell_exec_times), color='red', marker='v', label='True Sell Exec')
     ax2.set_yticks([-1, 1])
     ax2.set_yticklabels(["Sell Exec", "Buy Exec"])
     ax2.set_ylabel("Market Events")
@@ -96,13 +112,50 @@ def plot_model_brain(message_path, model_weights_path, device):
     ax3.grid(True, alpha=0.3)
 
     plt.tight_layout()
-    plt.show()
+
+    if save_path:
+        out_dir = os.path.dirname(save_path)
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        fig.savefig(save_path, dpi=150)
+        print(f"Saved evaluation plot to '{save_path}'")
+
+    if show:
+        plt.show()
+    else:
+        plt.close(fig)
+
+    return {
+        "num_events": len(mapped_types),
+        "buy_intensities": buy_intensities,
+        "sell_intensities": sell_intensities,
+        "save_path": save_path,
+    }
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Evaluate and plot Neural Hawkes predictions on test split.")
+    parser.add_argument("--data", default=DEFAULT_MSG_PATH, help="Path to LOBSTER message CSV.")
+    parser.add_argument("--weights", default=DEFAULT_WEIGHTS_PATH, help="Path to trained weights.")
+    parser.add_argument("--max-events", type=int, default=1000, help="Number of test events to plot.")
+    parser.add_argument("--seq-len", type=int, default=50, help="State reset interval.")
+    parser.add_argument("--nrows", type=int, default=None, help="Optional cap on CSV rows read.")
+    parser.add_argument("--save", default=None, help="Save plot to this path instead of blocking on GUI.")
+    parser.add_argument("--show", action="store_true", help="Display plot window even when --save is set.")
+    return parser.parse_args()
+
 
 if __name__ == "__main__":
-    device = torch.device("mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu")
-    
-    # Update these paths to point to your files
-    MSG_PATH = "Dataset/AMZN_2012-06-21_34200000_57600000_message_5.csv"
-    WEIGHTS_PATH = "hawkes_weights.pth"
-    
-    plot_model_brain(MSG_PATH, WEIGHTS_PATH, device)
+    args = parse_args()
+    show_plot = args.show or (args.save is None)
+    plot_model_brain(
+        message_path=args.data,
+        model_weights_path=args.weights,
+        device=get_device(),
+        split="test",
+        max_events=args.max_events,
+        seq_len=args.seq_len,
+        nrows=args.nrows,
+        save_path=args.save,
+        show=show_plot,
+    )
