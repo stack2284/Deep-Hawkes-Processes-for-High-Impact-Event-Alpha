@@ -1,99 +1,85 @@
-# Deep Hawkes Processes for High-Impact Event Alpha
+# Neural Hawkes Process on LOBSTER Order Book Events
 
-This project explores a Neural Hawkes Process for modeling high-frequency limit order book events from LOBSTER data and using the learned event intensities as a signal for simple alpha generation.
+A small PyTorch prototype that models limit order book event streams with a Continuous-Time LSTM (CT-LSTM) Neural Hawkes Process and replays predicted execution intensities alongside Level-1 order book imbalance (OBI).
 
-The codebase includes:
+No alpha, prediction accuracy, or trading performance is claimed. The included sample dataset covers a single stock (`AMZN`) on a single trading day (`2012-06-21`, 155,935 messages).
 
-- LOBSTER message parsing into event sequences
-- A continuous-time LSTM cell for asynchronous event modeling
-- Neural Hawkes training with negative log-likelihood loss
-- Intensity visualization for buy/sell executions
-- A simple event-driven backtest that combines Hawkes intensities with order book imbalance
-
-## Repository Structure
+## Project Layout
 
 ```text
 .
+├── .github/
+│   └── workflows/
+│       └── ci.yml
 ├── Dataset/
 │   ├── AMZN_2012-06-21_34200000_57600000_message_5.csv
 │   ├── AMZN_2012-06-21_34200000_57600000_orderbook_5.csv
 │   └── LOBSTER_SampleFiles_ReadMe.txt
+├── tests/
+│   └── test_hawkes.py
+├── .gitignore
+├── README.md
 ├── backtest.py
 ├── cell.py
 ├── data.py
 ├── evaluate.py
-├── hawkes_weights.pth
 ├── loss.py
 ├── model.py
+├── requirements.txt
 └── train.py
 ```
 
-## What The Project Does
+Generated artifacts such as trained weights (`build/hawkes_weights.pth`) and saved plots (`build/eval_plot.png`) are written under `build/`, which is git-ignored.
 
-The model treats order book activity as a sequence of timestamped discrete events. Each event is embedded, passed through a continuous-time LSTM cell, and converted into event intensities. Those intensities are then used to:
+## How It Works
 
-- fit the model via Hawkes-style log-likelihood
-- visualize predicted buy/sell pressure over time
-- drive a simple trading rule in the backtest
+### 1. Shared LOBSTER Loader (`data.py`)
 
-## Data
+All scripts load LOBSTER files through shared helpers in `data.py`:
 
-The included sample data is LOBSTER-format message and order book data for AMZN:
+- **Message columns**: `Time`, `Type`, `OrderID`, `Size`, `Price`, `Direction`.
+- **Inter-event gaps**: `TimeDelta = clip(Time.diff().fillna(0.0), 1e-9, None)`.
+- **Event mapping** (following `Dataset/LOBSTER_SampleFiles_ReadMe.txt`):
+  - `0`: Bid limit order submission (`Type == 1`, `Direction == 1`)
+  - `1`: Ask limit order submission (`Type == 1`, `Direction == -1`)
+  - `2`: Cancellation, deletion, or other (`Type in {2, 3}` or halt `7`)
+  - `3`: Buyer-initiated execution (`Type in {4, 5}`, `Direction == -1`, executing a resting sell limit order)
+  - `4`: Seller-initiated execution (`Type in {4, 5}`, `Direction == 1`, executing a resting buy limit order)
+- **Top-of-book order book**: reads Level-1 columns `[0, 1, 2, 3]` (`AskP1`, `AskS1`, `BidP1`, `BidS1`) and computes `OBI = (BidS1 - AskS1) / (BidS1 + AskS1 + 1e-9)`.
+- **Chronological split**: partitions the file in time order into 70% `train`, 15% `val`, and 15% `test` without overlap. `train.py` uses `train` and `val`; `evaluate.py` and `backtest.py` run only on the held-out `test` split.
 
-- `Dataset/AMZN_2012-06-21_34200000_57600000_message_5.csv`
-- `Dataset/AMZN_2012-06-21_34200000_57600000_orderbook_5.csv`
+### 2. Causal Continuous-Time Model (`cell.py`, `model.py`)
 
-Expected message columns:
+- `CTLSTMCell` decays the post-event cell state forward by elapsed time `dt` via `c_pre = c_post * exp(-decay_rate * dt)` and `h_pre = o_post * tanh(c_pre)`, then updates `(h_post, c_post, o_post, decay_rate)` after observing the next event.
+- `NeuralHawkesModel` predicts causal pre-event intensities `lambda(t_i^-)` strictly from history up to `i - 1` and `dt_i` before feeding event `i` into the cell. The same `predict_step` / `update_step` interface is used in `evaluate.py` and `backtest.py`.
+- `get_device()` selects `mps` (via `torch.backends.mps.is_available()`), then `cuda`, then `cpu`.
 
-1. `Time`
-2. `Type`
-3. `OrderID`
-4. `Size`
-5. `Price`
-6. `Direction`
+### 3. Negative Log-Likelihood (`loss.py`)
 
-The dataset loader computes `TimeDelta` from event timestamps and maps raw message types into model event classes used by the Neural Hawkes model.
+`HawkesLogLikelihoodLoss` computes average negative log-likelihood per valid event:
 
-## Model Overview
+- **Event term**: `log(lambda_{e_i}(t_i^-) + eps)` for the observed event class `e_i`.
+- **Integral penalty**: integrates total intensity over `(t_{i-1}, t_i]` using a composite trapezoidal rule over an evenly spaced grid evaluated along the exponentially decaying cell state (`interval_intensities`).
 
-### 1. `cell.py`
+## Setup
 
-Implements `CTLSTMCell`, a continuous-time LSTM cell that:
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
 
-- decays the cell state as a function of elapsed time
-- updates hidden state when a new event arrives
-- supports irregularly spaced event streams
+## Run
 
-### 2. `model.py`
+### 1. Train
 
-Defines `NeuralHawkesModel`, which contains:
-
-- an event embedding layer
-- the continuous-time LSTM cell
-- a linear intensity head with `softplus` activation
-
-The forward pass returns:
-
-- hidden states
-- decay rates
-- base event intensities
-
-### 3. `loss.py`
-
-Defines `HawkesLogLikelihoodLoss`, which approximates the negative log-likelihood by combining:
-
-- reward for assigning high intensity to the observed event
-- penalty for maintaining high total intensity between events
-
-## Training
-
-Train the model with:
+Trains on the chronological `train` split (70%), monitors `val` NLL (15%), and saves the best validation checkpoint to `build/hawkes_weights.pth` (leaving the final 15% `test` split untouched):
 
 ```bash
 python3 train.py
 ```
 
-Default training configuration in `train.py`:
+Default settings in `train.py`:
 
 - `NUM_EVENT_TYPES = 5`
 - `BATCH_SIZE = 64`
@@ -102,86 +88,44 @@ Default training configuration in `train.py`:
 - `HIDDEN_DIM = 64`
 - `EPOCHS = 30`
 - `LEARNING_RATE = 1e-3`
+- `MAX_GRAD_NORM = 1.0`
 
-The script automatically selects:
+Optional CLI flags include `--data`, `--output`, `--epochs`, `--batch-size`, `--seq-len`, `--lr`, and `--nrows`.
 
-- `mps` on Apple Silicon if available
-- `cuda` if available
-- otherwise `cpu`
+### 2. Evaluate and Plot (Test Split)
 
-At the end of training, weights are saved to:
+Loads trained weights (`weights_only=True`) and runs causal inference on the held-out `test` split (first 1,000 test events by default). Raises `FileNotFoundError` if weights are missing.
 
-```text
-hawkes_weights.pth
-```
-
-## Evaluation And Visualization
-
-To visualize price, true execution events, and predicted buy/sell intensities:
+For headless environments, save directly to a file with `--save`:
 
 ```bash
-python3 evaluate.py
+python3 evaluate.py --save build/eval_plot.png
 ```
 
-`evaluate.py`:
+Omit `--save` (or add `--show`) to open an interactive matplotlib window.
 
-- loads the first 1000 events from the LOBSTER message file
-- runs sequential inference using the trained model
-- plots:
-  - price
-  - true market buy/sell executions
-  - predicted buy and sell intensities
+### 3. Event-Driven Replay (Test Split)
 
-## Backtesting
-
-Run the simple strategy backtest with:
+Streams the held-out `test` split messages and Level-1 quotes using a toy threshold rule (long 100 shares when predicted buy execution intensity and OBI exceed thresholds; exit when sell execution intensity and negative OBI exceed thresholds). Raises `FileNotFoundError` if weights are missing instead of running with random weights:
 
 ```bash
 python3 backtest.py
 ```
 
-The backtest:
+## Test
 
-- streams message and top-of-book data
-- computes order book imbalance (OBI)
-- estimates buy and sell execution intensity from the Hawkes model
-- enters long when:
-  - predicted buy intensity is high
-  - OBI is sufficiently positive
-  - current inventory is flat
-- exits when:
-  - predicted sell intensity is high
-  - OBI is sufficiently negative
-
-The script prints rolling mark-to-market updates and a final summary including:
-
-- total trades
-- fees paid
-- ending capital
-- net profit
-
-## Dependencies
-
-This repository does not currently include a `requirements.txt`, but the code imports:
-
-- `torch`
-- `pandas`
-- `numpy`
-- `matplotlib`
-
-A typical setup is:
+Run the offline test suite (event mapping and aggressor direction, `TimeDelta` and Level-1 order book parsing, chronological split isolation, perturbation and zero-gradient causality checks, trapezoidal integral loss, missing-weight error handling, and a short end-to-end train/eval/backtest smoke run):
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install torch pandas numpy matplotlib
+pytest -v
 ```
 
-## Typical Workflow
+GitHub Actions (`.github/workflows/ci.yml`) runs `pytest -v` on pushes and pull requests.
 
-1. Place LOBSTER message and order book CSVs in `Dataset/`
-2. Train the model with `python3 train.py`
-3. Inspect learned intensities with `python3 evaluate.py`
-4. Run the toy strategy with `python3 backtest.py`
+## Known Limits
 
-This repo is a solid experimental prototype. 
+- **Single stock, single day**: the included dataset is one day of `AMZN` (`2012-06-21`). It cannot establish cross-day or cross-ticker generalization, nor trading alpha.
+- **Chunk resets**: hidden states reset every `SEQ_LEN` events (50 by default) during both training and sequential replay.
+- **Simplified microstructure**: order size, price levels deeper than Level 1, queue priority, partial fills, market impact, and execution latency are not modeled.
+- **Uncalibrated toy replay**: `backtest.py` uses fixed placeholder thresholds (`HAWKES_VOLATILITY_THRESHOLD = 15.0`, `OBI_CONFIDENCE_THRESHOLD = 0.3`, flat `$0.50` fee per trade) for illustration only.
+- **No reported empirical results**: no accuracy, NLL, latency, PnL, or Sharpe metrics are claimed in this README.
