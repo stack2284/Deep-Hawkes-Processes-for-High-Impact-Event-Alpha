@@ -1,80 +1,85 @@
-import torch 
-import torch.nn as nn 
- 
+import torch
+import torch.nn as nn
 
-class HawkesLogLikelihoodLoss(nn.Module) : 
-    
-    """
-        computing negative log likilihood for a Neural hawkes process 
-    """
 
-    def __init__(self , eps=1e-9):
-        super().__init__() 
+class HawkesLogLikelihoodLoss(nn.Module):
+    """Negative log-likelihood for a Neural Hawkes Process."""
+
+    def __init__(self, eps=1e-9):
+        super().__init__()
         self.eps = eps
-    
-    def forward (self , intensities , even_types , time_deltas , mask) : 
+
+    def forward(self, intensities, event_types, time_deltas, mask, interval_intensities=None):
+        """Compute average negative log-likelihood per valid event.
+
+        Args:
+            intensities: [batch, seq_len, num_event_types] causal pre-event intensities lambda(t_i^-).
+            event_types: [batch, seq_len] observed event class indices.
+            time_deltas: [batch, seq_len] inter-event time gaps dt_i.
+            mask: [batch, seq_len] boolean or 0/1 mask for valid events.
+            interval_intensities: Optional [batch, seq_len, num_points, num_event_types]
+                intensities evaluated on an evenly spaced grid over [0, dt_i] for
+                composite trapezoidal integration. If None, uses endpoint intensities.
         """
-            intensities [batch , seq_len , number_event_types ] (predicted lambda) 
-            event_types : [batch , seq_len] 
-            time_deltas [Batch , seq_len ] time to event 
-            mask if valid sample or not 
-        """
-        # ---------------------------------------------------------
-        # The Reward (Log-Likelihood of the actual events)
-        # ---------------------------------------------------------
-        # We only care about the intensity of the event that ACTUALLY happened.
-        # .gather() extracts the specific intensity for the true event type.
+        mask_f = mask.to(dtype=intensities.dtype)
+        time_deltas = time_deltas.to(dtype=intensities.dtype)
 
-        event_types_expanded = even_types.unsqueeze(2) 
-        true_event_intensisties = intensities.gather(dim=2 , index=event_types_expanded).squeeze(2)
+        # Part 1: Log-intensity of the observed event at t_i^-
+        event_types_expanded = event_types.unsqueeze(2)
+        true_event_intensities = intensities.gather(dim=2, index=event_types_expanded).squeeze(2)
+        event_ll = torch.log(true_event_intensities + self.eps) * mask_f
 
-        #calc log (lambda) apply mask to zero out padding 
-        event_ll = torch.log(true_event_intensisties + self.eps) * mask 
+        # Part 2: Integral of total intensity over (t_{i-1}, t_i]
+        if interval_intensities is not None:
+            total_grid = interval_intensities.sum(dim=-1)
+            num_points = total_grid.shape[2]
+            if num_points < 2:
+                avg_total_intensity = total_grid.mean(dim=2)
+            else:
+                weights = torch.ones(num_points, device=total_grid.device, dtype=total_grid.dtype)
+                weights[0] = 0.5
+                weights[-1] = 0.5
+                weights = weights / (num_points - 1)
+                avg_total_intensity = (total_grid * weights).sum(dim=2)
+        else:
+            avg_total_intensity = intensities.sum(dim=2)
 
-        # ---------------------------------------------------------
-        # PART 2: The Penalty (Integral of all intensities over the time gap)
-        # ---------------------------------------------------------
-        # The model must pay a penalty for predicting high intensity when nothing happened.
-        # We sum the intensity of ALL possible events.
+        integral_penalty = (avg_total_intensity * time_deltas) * mask_f
 
-        total_intensities = intensities.sum(dim=2) 
-        integral_penalty = (total_intensities * time_deltas) * mask 
-
-        # ---------------------------------------------------------
-        # PART 3: Combine and Average
-        # ---------------------------------------------------------
-        # Total Log-Likelihood = sum(Rewards) - sum(Penalties)
-        # We want to MAXIMIZE Log-Likelihood, which means MINIMIZING Negative Log-Likelihood
+        # Part 3: Average negative log-likelihood over valid events
         log_likelihood = event_ll - integral_penalty
-        num_valid_event = mask.sum() 
-        loss = - log_likelihood.sum() / (num_valid_event + self.eps) 
-
-        return loss 
-    
-
-def test() : 
-   batch_size = 32
-   seq_len = 50
-   num_event_types = 3
-
-   criterion = HawkesLogLikelihoodLoss()
-   mock_intensities = torch.rand(batch_size, seq_len, num_event_types) + 0.1
-   mock_events = torch.randint(0, num_event_types, (batch_size, seq_len))
-   mock_time_deltas = torch.rand(batch_size, seq_len) * 0.05
-   mock_mask = torch.ones(batch_size, seq_len, dtype=torch.bool)
-   mock_mask[:, -5:] = False
-
-   #calc loss here 
-   loss = criterion(mock_intensities, mock_events, mock_time_deltas, mock_mask)
-   print(f"NLL Loss: {loss.item():.4f}")
-   exploding_intensities = mock_intensities * 1000
-   exploding_loss = criterion(exploding_intensities, mock_events, mock_time_deltas, mock_mask)
-   print(f"Loss with Higher Intensities should be Higher : {exploding_loss.item():.4f}")
+        num_valid_events = mask_f.sum()
+        loss = -log_likelihood.sum() / (num_valid_events + self.eps)
+        return loss
 
 
-if __name__ == "__main__" : 
-    test() 
+def test():
+    batch_size = 16
+    seq_len = 25
+    num_event_types = 5
+    num_points = 9
+
+    criterion = HawkesLogLikelihoodLoss()
+    mock_interval = torch.rand(batch_size, seq_len, num_points, num_event_types) + 0.1
+    mock_intensities = mock_interval[:, :, -1, :]
+    mock_events = torch.randint(0, num_event_types, (batch_size, seq_len))
+    mock_time_deltas = torch.rand(batch_size, seq_len) * 0.05 + 1e-4
+    mock_mask = torch.ones(batch_size, seq_len, dtype=torch.bool)
+    mock_mask[:, -5:] = False
+
+    loss = criterion(mock_intensities, mock_events, mock_time_deltas, mock_mask, mock_interval)
+    exploding_loss = criterion(
+        mock_intensities * 1000,
+        mock_events,
+        mock_time_deltas,
+        mock_mask,
+        mock_interval * 1000,
+    )
+    assert exploding_loss.item() > loss.item()
+
+    print(f"NLL Loss: {loss.item():.4f}")
+    print(f"Loss with Higher Intensities: {exploding_loss.item():.4f}")
 
 
-
-
+if __name__ == "__main__":
+    test()
